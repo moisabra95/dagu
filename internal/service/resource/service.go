@@ -5,6 +5,7 @@ package resource
 
 import (
 	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,12 +21,13 @@ import (
 
 // Service collects system resource metrics at regular intervals.
 type Service struct {
-	config *config.Config
-	store  Store
-	cancel context.CancelFunc
-	done   chan struct{}
-	mu     sync.Mutex
-	latest atomic.Pointer[Sample]
+	config   *config.Config
+	store    Store
+	storeErr error
+	cancel   context.CancelFunc
+	done     chan struct{}
+	mu       sync.Mutex
+	latest   atomic.Pointer[Sample]
 	// cgroup reads the limits of the process's container, if it has any.
 	cgroup cgroup
 	// prevCPU is the cgroup's CPU time at the previous sample, which the
@@ -102,9 +104,8 @@ const defaultMonitoringInterval = 10 * time.Second
 
 // NewService creates a new resource Service configured with cfg.
 // It panics if cfg is nil. If cfg.Monitoring.Interval is not greater than zero,
-// it is set to defaultMonitoringInterval. The returned Service uses an in-memory
-// store with retention taken from cfg.Monitoring.Retention and has its done
-// channel initialized; the cancel function is not set.
+// it is set to defaultMonitoringInterval. DAGU_RESOURCE_PG_DSN selects persistent
+// resource history. Both stores use the configured monitoring retention.
 func NewService(cfg *config.Config) *Service {
 	if cfg == nil {
 		panic("config must not be nil")
@@ -113,23 +114,41 @@ func NewService(cfg *config.Config) *Service {
 	if cfg.Monitoring.Interval <= 0 {
 		cfg.Monitoring.Interval = defaultMonitoringInterval
 	}
-	return &Service{
+	svc := &Service{
 		config:     cfg,
 		store:      NewMemoryStore(cfg.Monitoring.Retention, cfg.Monitoring.Interval),
 		done:       make(chan struct{}),
 		cgroup:     cgroup{root: "/"},
 		cpuHistory: NewRingBuffer[cpuPoint](int(cpuWindow/cfg.Monitoring.Interval) + 1),
 	}
+	if dsn := os.Getenv("DAGU_RESOURCE_PG_DSN"); dsn != "" {
+		pg, err := openPostgresStore(dsn, cfg.Monitoring.Retention)
+		svc.storeErr = err
+		if err == nil {
+			svc.store = pg
+		}
+	}
+	return svc
 }
 
 // Start begins collecting metrics. Safe to call multiple times.
 func (s *Service) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.storeErr != nil {
+		return s.storeErr
+	}
 	if s.cancel != nil {
 		return nil // Already started
 	}
 
+	if pg, ok := s.store.(*postgresStore); ok {
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := pg.db.ExecContext(checkCtx, "SELECT 1 FROM dagu_storage.resource_sample LIMIT 0"); err != nil {
+			return err
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 
@@ -148,6 +167,9 @@ func (s *Service) Stop(ctx context.Context) error {
 		<-s.done
 	} else {
 		s.mu.Unlock()
+	}
+	if pg, ok := s.store.(*postgresStore); ok && pg != nil {
+		_ = pg.db.Close()
 	}
 	logger.Info(ctx, "Resource monitoring service stopped")
 	return nil

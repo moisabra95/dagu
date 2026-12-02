@@ -146,6 +146,8 @@ docker run --rm -v ~/.dagu:/var/lib/dagu -p 8080:8080 ghcr.io/dagucloud/dagu:lat
 > [container-step Docker setup](https://docs.dagu.sh/getting-started/installation/docker#run-container-steps-when-dagu-runs-in-docker).
 > Mounting the Docker socket grants workflows control of the host daemon.
 
+For PostgreSQL-backed storage and persistent resource metrics in this fork, see the [Docker Compose guide](deploy/postgres/README.md).
+
 **Kubernetes (Helm):**
 
 ```sh

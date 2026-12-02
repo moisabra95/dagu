@@ -1,0 +1,60 @@
+name: dagu-postgres
+
+services:
+  postgres:
+    restart: unless-stopped
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: dagu
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    secrets: [db_password]
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/10-dagu.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d dagu && test -s /var/lib/postgresql/data/dagu-ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+  dagu:
+    restart: unless-stopped
+    build:
+      context: .
+      args:
+        DAGU_IMAGE: ${DAGU_IMAGE:-dagu-fork:local}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    devices: ["/dev/fuse:/dev/fuse"]
+    cap_add: [SYS_ADMIN]
+    security_opt: ["apparmor:unconfined"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: dagu
+      PGUSER: dagu_app
+      PGPASSWORD_FILE: /run/secrets/db_password
+      DAGU_RESOURCE_PG_DSN: postgresql://dagu_app@postgres/dagu?sslmode=disable
+      DAGU_RESOURCE_PG_PASSWORD_FILE: /run/secrets/db_password
+      DAGU_PG_CAPACITY_PATH: /run/database-capacity
+      DAGU_HOME: /var/lib/dagu
+      # Commands run with `docker compose exec` inherit this home, so
+      # user-scoped CLI state also stays on the database mount.
+      HOME: /var/lib/dagu/.user-home
+    volumes:
+      - type: volume
+        source: database
+        target: /run/database-capacity
+        read_only: true
+        volume:
+          subpath: dagu-capacity
+    tmpfs:
+      - /var/lib/dagu
+    secrets: [db_password]
+    ports:
+      - "127.0.0.1:${DAGU_HTTP_PORT:-8080}:8080"
+volumes:
+  database:
+secrets:
+  db_password:
+    environment: DAGU_POSTGRES_PASSWORD
